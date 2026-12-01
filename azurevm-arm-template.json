@@ -186,6 +186,10 @@
     "publicIpAddress": {
       "type": "string",
       "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIPAddresses_vm_name'))).ipAddress]"
+    },
+    "vmResourceName": {
+      "type": "string",
+      "value": "[variables('virtualMachines_vm_name')]"
     }
   }
 }

@@ -95,6 +95,31 @@ if [[ ! "$vm_name" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,14}$ ]]; then
   exit 1
 fi
 
+while :; do
+  read -r -p "Deploy the periodic idle-shutdown Azure Function? [Y/n]: " deploy_idle_function
+  case "$deploy_idle_function" in
+    ""|y|Y|yes|YES|Yes)
+      deploy_idle_function=1
+      break
+      ;;
+    n|N|no|NO|No)
+      deploy_idle_function=0
+      break
+      ;;
+    *)
+      echo "Enter yes or no." >&2
+      ;;
+  esac
+done
+function_source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/azure_function"
+if (( deploy_idle_function )) &&
+  [[ ! -f "$function_source_dir/function_app.py" ||
+    ! -f "$function_source_dir/host.json" ||
+    ! -f "$function_source_dir/requirements.txt" ]]; then
+  echo "Azure Function source files are missing from: $function_source_dir" >&2
+  exit 1
+fi
+
 default_resource_group="rg-azurevm-${location}"
 read -r -p "Resource group [$default_resource_group]: " resource_group
 resource_group="${resource_group:-$default_resource_group}"
@@ -248,7 +273,107 @@ public_ip="$(az deployment group create \
   --output tsv \
   --only-show-errors)"
 printf 'VM public IP: %s\n' "$public_ip"
+vm_resource_name="$(az deployment group show \
+  --name "$deployment_name" \
+  --resource-group "$resource_group" \
+  --query "properties.outputs.vmResourceName.value" \
+  --output tsv \
+  --only-show-errors)"
 if (( generated_password )); then
   printf 'Administrator username: %s\nGenerated administrator password: %s\n' "$admin_username" "$admin_password"
 fi
 unset admin_password
+
+if (( deploy_idle_function )); then
+  function_suffix="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+  function_app_name="func-azurevm-${function_suffix}"
+  function_storage_name="stazurevm${function_suffix}"
+  subscription_id="$(az account show --query id --output tsv --only-show-errors)"
+  vm_resource_id="$(az vm show \
+    --resource-group "$resource_group" \
+    --name "$vm_resource_name" \
+    --query id \
+    --output tsv \
+    --only-show-errors)"
+
+  echo "Creating storage account '$function_storage_name' for the idle-shutdown function..."
+  az storage account create \
+    --name "$function_storage_name" \
+    --resource-group "$resource_group" \
+    --location "$location" \
+    --sku Standard_LRS \
+    --kind StorageV2 \
+    --min-tls-version TLS1_2 \
+    --allow-blob-public-access false \
+    --output none \
+    --only-show-errors
+
+  echo "Creating idle-shutdown Function App '$function_app_name'..."
+  az functionapp create \
+    --name "$function_app_name" \
+    --resource-group "$resource_group" \
+    --consumption-plan-location "$location" \
+    --runtime python \
+    --runtime-version 3.11 \
+    --functions-version 4 \
+    --storage-account "$function_storage_name" \
+    --os-type Linux \
+    --output none \
+    --only-show-errors
+
+  az functionapp identity assign \
+    --name "$function_app_name" \
+    --resource-group "$resource_group" \
+    --output none \
+    --only-show-errors
+
+  function_principal_id="$(az functionapp identity show \
+    --name "$function_app_name" \
+    --resource-group "$resource_group" \
+    --query principalId \
+    --output tsv \
+    --only-show-errors)"
+  az role assignment create \
+    --assignee-object-id "$function_principal_id" \
+    --assignee-principal-type ServicePrincipal \
+    --role "Virtual Machine Contributor" \
+    --scope "$vm_resource_id" \
+    --output none \
+    --only-show-errors
+
+  az functionapp config appsettings set \
+    --name "$function_app_name" \
+    --resource-group "$resource_group" \
+    --settings \
+      "VM_SUBSCRIPTION_ID=$subscription_id" \
+      "VM_RESOURCE_GROUP=$resource_group" \
+      "VM_NAME=$vm_resource_name" \
+      "VM_IDLE_THRESHOLD_MINUTES=30" \
+      "FUNCTIONS_WORKER_RUNTIME=python" \
+      "FUNCTIONS_EXTENSION_VERSION=~4" \
+      "SCM_DO_BUILD_DURING_DEPLOYMENT=true" \
+      "ENABLE_ORYX_BUILD=true" \
+    --output none \
+    --only-show-errors
+
+  function_package_file="$(python3 -c 'import tempfile; print(tempfile.mkstemp(suffix=".zip")[1])')"
+  trap 'rm -f -- "$parameters_file" "$function_package_file"' EXIT
+  python3 - "$function_source_dir" "$function_package_file" <<'PY'
+import pathlib
+import sys
+import zipfile
+
+source_dir = pathlib.Path(sys.argv[1])
+with zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED) as package:
+    for name in ("function_app.py", "host.json", "requirements.txt"):
+        package.write(source_dir / name, arcname=name)
+PY
+  az functionapp deployment source config-zip \
+    --name "$function_app_name" \
+    --resource-group "$resource_group" \
+    --src "$function_package_file" \
+    --build-remote true \
+    --only-show-errors
+  echo "Idle-shutdown function enabled: checks every 5 minutes and deallocates after 30 minutes idle."
+  echo "Function App: $function_app_name"
+fi
