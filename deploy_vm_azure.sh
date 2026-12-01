@@ -109,6 +109,18 @@ read -r -p "Image offer [WindowsServer]: " offer
 offer="${offer:-WindowsServer}"
 read -r -p "Image SKU [2022-datacenter-azure-edition]: " sku
 sku="${sku:-2022-datacenter-azure-edition}"
+storage_account_types=("Standard_LRS" "StandardSSD_LRS" "Premium_LRS")
+printf 'OS disk storage options: %s\n' "${storage_account_types[*]}"
+while :; do
+  read -r -p "OS disk storage account type [StandardSSD_LRS]: " storage_account_type
+  storage_account_type="${storage_account_type:-StandardSSD_LRS}"
+  for option in "${storage_account_types[@]}"; do
+    if [[ "$storage_account_type" == "$option" ]]; then
+      break 2
+    fi
+  done
+  echo "Choose one of the listed OS disk storage account types." >&2
+done
 read -r -p "Administrator username [azureuser]: " admin_username
 admin_username="${admin_username:-azureuser}"
 if [[ ! "$admin_username" =~ ^[A-Za-z][A-Za-z0-9._-]{0,19}$ ]]; then
@@ -190,6 +202,7 @@ VM_NAME="$vm_name" \
 PUBLISHER="$publisher" \
 OFFER="$offer" \
 SKU="$sku" \
+STORAGE_ACCOUNT_TYPE="$storage_account_type" \
 ADMIN_USERNAME="$admin_username" \
 ADMIN_PASSWORD="$admin_password" \
 LOCATION="$location" \
@@ -204,6 +217,7 @@ values = {
     "publisher": os.environ["PUBLISHER"],
     "offer": os.environ["OFFER"],
     "sku": os.environ["SKU"],
+    "storageAccountType": os.environ["STORAGE_ACCOUNT_TYPE"],
     "adminUsername": os.environ["ADMIN_USERNAME"],
     "adminPassword": os.environ["ADMIN_PASSWORD"],
     "location": os.environ["LOCATION"],
