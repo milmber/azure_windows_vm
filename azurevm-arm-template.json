@@ -21,6 +21,10 @@
     "sku": {
       "type": "string"
     },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B2s_v2"
+    },
     "storageAccountType": {
       "type": "string",
       "defaultValue": "StandardSSD_LRS",
@@ -150,7 +154,7 @@
       ],
       "properties": {
         "hardwareProfile": {
-          "vmSize": "Standard_B2s"
+          "vmSize": "[parameters('vmSize')]"
         },
         "osProfile": {
           "computerName": "[parameters('vmName')]",

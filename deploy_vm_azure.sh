@@ -17,6 +17,10 @@ if [[ ! -f "$template_file" ]]; then
   echo "ARM template not found: $template_file" >&2
   exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Python 3 is required to format Azure VM size availability results." >&2
+  exit 1
+fi
 
 detected_ip=""
 if command -v curl >/dev/null 2>&1; then
@@ -88,6 +92,78 @@ while :; do
   echo "Choose one of the region names listed above." >&2
 done
 
+echo "Checking available VM sizes in '$location'..."
+vm_sku_json="$(az vm list-skus \
+  --location "$location" \
+  --resource-type virtualMachines \
+  --query "[?starts_with(name, 'Standard_')].[name, restrictions, capabilities]" \
+  --output json \
+  --only-show-errors)"
+vm_sku_rows="$(python3 -c '
+import json
+import sys
+
+location = sys.argv[1].lower()
+rows = json.load(sys.stdin)
+available = []
+for name, restrictions, capabilities in rows:
+    is_restricted = False
+    for restriction in restrictions or []:
+        if restriction.get("type") != "Location":
+            continue
+        info = restriction.get("restrictionInfo") or {}
+        restricted_locations = {
+            value.lower()
+            for value in (restriction.get("values") or []) + (info.get("locations") or [])
+        }
+        if location in restricted_locations:
+            is_restricted = True
+            break
+    if is_restricted:
+        continue
+
+    capability_values = {
+        capability.get("name"): capability.get("value")
+        for capability in capabilities or []
+    }
+    vcpus = capability_values.get("vCPUs", "?")
+    memory = capability_values.get("MemoryGB", "?")
+    available.append((name, vcpus, memory))
+
+for name, vcpus, memory in sorted(available):
+    print(f"{name}\t{vcpus}\t{memory}")
+' "$location" <<< "$vm_sku_json")"
+available_vm_sizes=()
+default_vm_size="Standard_B2s_v2"
+default_vm_size_available=0
+printf 'Available VM sizes in %s:\n' "$location"
+while IFS=$'\t' read -r size vcpus memory; do
+  [[ -n "$size" ]] || continue
+  printf '  %-28s %3s vCPU  %s GiB RAM\n' "$size" "$vcpus" "$memory"
+  available_vm_sizes+=("$size")
+  if [[ "$size" == "$default_vm_size" ]]; then
+    default_vm_size_available=1
+  fi
+done <<< "$vm_sku_rows"
+if (( ${#available_vm_sizes[@]} == 0 )); then
+  echo "Azure returned no available Standard VM sizes in '$location'." >&2
+  exit 1
+fi
+if (( default_vm_size_available == 0 )); then
+  echo "$default_vm_size is not available in '$location'; defaulting to '${available_vm_sizes[0]}'." >&2
+  default_vm_size="${available_vm_sizes[0]}"
+fi
+while :; do
+  read -r -p "VM size [$default_vm_size]: " vm_size
+  vm_size="${vm_size:-$default_vm_size}"
+  for available_size in "${available_vm_sizes[@]}"; do
+    if [[ "$vm_size" == "$available_size" ]]; then
+      break 2
+    fi
+  done
+  echo "Choose one of the available VM sizes listed above." >&2
+done
+
 read -r -p "Windows computer name [azurevm]: " vm_name
 vm_name="${vm_name:-azurevm}"
 if [[ ! "$vm_name" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,14}$ ]]; then
@@ -123,17 +199,94 @@ fi
 default_resource_group="rg-azurevm-${location}"
 read -r -p "Resource group [$default_resource_group]: " resource_group
 resource_group="${resource_group:-$default_resource_group}"
+resource_group="$(printf '%s' "$resource_group" | tr '[:upper:]' '[:lower:]')"
 if [[ ${#resource_group} -gt 90 || ! "$resource_group" =~ ^[A-Za-z0-9_.()-]+$ || "$resource_group" == *"." ]]; then
   echo "Resource group name must be 1-90 characters, use only letters, numbers, underscores, periods, hyphens, or parentheses, and not end with a period." >&2
   exit 1
 fi
 
-read -r -p "Image publisher [MicrosoftWindowsServer]: " publisher
-publisher="${publisher:-MicrosoftWindowsServer}"
-read -r -p "Image offer [WindowsServer]: " offer
-offer="${offer:-WindowsServer}"
-read -r -p "Image SKU [2022-datacenter-azure-edition]: " sku
-sku="${sku:-2022-datacenter-azure-edition}"
+all_image_publishers="$(az vm image list-publishers \
+  --location "$location" \
+  --query "[].name" \
+  --output tsv \
+  --only-show-errors)"
+image_publishers="$(python3 -c '
+import sys
+
+for publisher in sys.stdin:
+    publisher = publisher.rstrip("\r\n")
+    if "windows" in publisher.casefold():
+        print(publisher)
+' <<< "$all_image_publishers")"
+if [[ -z "$image_publishers" ]]; then
+  echo "Azure returned no Windows image publishers for '$location'." >&2
+  exit 1
+fi
+printf 'Available Windows image publishers in %s:\n%s\n' "$location" "$image_publishers"
+default_image_publisher="MicrosoftWindowsDesktop"
+if ! grep -Fxq -- "$default_image_publisher" <<< "$image_publishers"; then
+  default_image_publisher="${image_publishers%%$'\n'*}"
+  echo "MicrosoftWindowsDesktop is not available in this region; defaulting to '$default_image_publisher'."
+fi
+while :; do
+  read -r -p "Image publisher [$default_image_publisher]: " publisher
+  publisher="${publisher:-$default_image_publisher}"
+  if grep -Fxq -- "$publisher" <<< "$image_publishers"; then
+    break
+  fi
+  echo "Choose one of the Windows image publishers listed above." >&2
+done
+
+image_offers="$(az vm image list-offers \
+  --location "$location" \
+  --publisher "$publisher" \
+  --query "[].name" \
+  --output tsv \
+  --only-show-errors)"
+if [[ -z "$image_offers" ]]; then
+  echo "Azure returned no image offers for publisher '$publisher' in '$location'." >&2
+  exit 1
+fi
+printf 'Available image offers for %s in %s:\n%s\n' "$publisher" "$location" "$image_offers"
+default_image_offer="windows-11"
+if ! grep -Fxq -- "$default_image_offer" <<< "$image_offers"; then
+  default_image_offer="${image_offers%%$'\n'*}"
+  echo "windows-11 is not available for this publisher; defaulting to '$default_image_offer'."
+fi
+while :; do
+  read -r -p "Image offer [$default_image_offer]: " offer
+  offer="${offer:-$default_image_offer}"
+  if grep -Fxq -- "$offer" <<< "$image_offers"; then
+    break
+  fi
+  echo "Choose one of the image offers listed above." >&2
+done
+
+image_skus="$(az vm image list-skus \
+  --location "$location" \
+  --publisher "$publisher" \
+  --offer "$offer" \
+  --query "[].name" \
+  --output tsv \
+  --only-show-errors)"
+if [[ -z "$image_skus" ]]; then
+  echo "Azure returned no image SKUs for publisher '$publisher' and offer '$offer' in '$location'." >&2
+  exit 1
+fi
+printf 'Available image SKUs in %s:\n%s\n' "$location" "$image_skus"
+default_image_sku="win11-26h2-pro"
+if ! grep -Fxq -- "$default_image_sku" <<< "$image_skus"; then
+  default_image_sku="${image_skus%%$'\n'*}"
+  echo "The usual Windows Server SKU is not available in this region; defaulting to '$default_image_sku'."
+fi
+while :; do
+  read -r -p "Image SKU [$default_image_sku]: " sku
+  sku="${sku:-$default_image_sku}"
+  if grep -Fxq -- "$sku" <<< "$image_skus"; then
+    break
+  fi
+  echo "Choose one of the image SKUs listed above." >&2
+done
 storage_account_types=("Standard_LRS" "StandardSSD_LRS" "Premium_LRS")
 printf 'OS disk storage options: %s\n' "${storage_account_types[*]}"
 while :; do
@@ -231,6 +384,7 @@ STORAGE_ACCOUNT_TYPE="$storage_account_type" \
 ADMIN_USERNAME="$admin_username" \
 ADMIN_PASSWORD="$admin_password" \
 LOCATION="$location" \
+VM_SIZE="$vm_size" \
 python3 - "$parameters_file" <<'PY'
 import json
 import os
@@ -246,6 +400,7 @@ values = {
     "adminUsername": os.environ["ADMIN_USERNAME"],
     "adminPassword": os.environ["ADMIN_PASSWORD"],
     "location": os.environ["LOCATION"],
+    "vmSize": os.environ["VM_SIZE"],
 }
 parameters = {
     "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
